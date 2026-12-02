@@ -9,6 +9,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+import warnings
 
 from wevisone_vl.prompts import build_prompt
 
@@ -79,10 +80,13 @@ class CocoDetectionSource:
                 if category_id not in crowds[image_id]:
                     try:
                         box = _box_tokens(annotation["bbox"], width, height)
-                    except (KeyError, TypeError, ValueError) as error:
-                        raise ValueError(
-                            f"{path}: image {image_id}, annotation {annotation.get('id')}: {error}"
-                        ) from error
+                    except ValueError as exc:
+                        warnings.warn(
+                            f"skipping annotation {annotation.get('id')} "
+                            f"for image {annotation.get('image_id')}: {exc}",
+                            stacklevel=2,
+                        )
+                        continue
                     by_category[category_id].append(box)
 
             queries = [
