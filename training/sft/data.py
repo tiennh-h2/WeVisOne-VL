@@ -1,4 +1,4 @@
-"""JSONL datasets for WeVisOne-VL supervised fine-tuning.
+"""JSONL and COCO datasets for WeVisOne-VL supervised fine-tuning.
 
 Every line of a dataset file is one conversation; see ``training/README.md``
 for the full schema. Several files are mixed with per-file sampling ratios.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import re
 from collections.abc import Sequence
@@ -21,6 +22,8 @@ import yaml
 from PIL import Image
 
 from wevisone_vl.config import SEG_SPECIAL_TOKENS
+
+from .coco import CocoDetectionOptions, CocoDetectionSource
 
 logger = logging.getLogger(__name__)
 
@@ -36,16 +39,19 @@ KIND_TEXT, KIND_IMAGE, KIND_MASKS = 0, 1, 2
 class DatasetSpec:
     path: Path
     ratio: float = 1.0
+    coco: CocoDetectionOptions | None = None
 
 
 def load_data_config(path: str) -> list[DatasetSpec]:
-    """Read a mixture YAML, or wrap a single JSONL file as a one-entry mixture.
+    """Read a mixture YAML or a single JSONL or COCO file.
 
     Relative JSONL paths inside the YAML are resolved against the YAML's directory.
     """
     config_path = Path(path).expanduser().resolve()
     if config_path.suffix == ".jsonl":
         return [DatasetSpec(config_path)]
+    if config_path.suffix == ".json":
+        return [DatasetSpec(config_path, coco=CocoDetectionOptions(config_path.parent))]
 
     with config_path.open(encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
@@ -59,14 +65,27 @@ def load_data_config(path: str) -> list[DatasetSpec]:
 
     specs = []
     for entry in entries:
-        unknown = set(entry) - {"path", "ratio"}
+        coco = "annotations" in entry
+        allowed = (
+            {"annotations", "images", "query_mode", "phrase_sampling", "negative_queries_per_image"}
+            if coco else {"path"}
+        )
+        unknown = set(entry) - allowed - {"ratio"}
         if unknown:
             raise ValueError(f"unknown keys {sorted(unknown)} in dataset entry {entry}")
-        jsonl = resolve(entry["path"])
+        source = resolve(entry["annotations" if coco else "path"])
         ratio = float(entry.get("ratio", 1.0))
-        if ratio < 0:
-            raise ValueError(f"ratio must be non-negative, got {ratio} for {jsonl}")
-        specs.append(DatasetSpec(jsonl, ratio))
+        if not math.isfinite(ratio) or ratio < 0:
+            raise ValueError(f"ratio must be finite and non-negative, got {ratio} for {source}")
+        options = None
+        if coco:
+            options = CocoDetectionOptions(
+                images=resolve(entry["images"]) if "images" in entry else source.parent,
+                query_mode=entry.get("query_mode", "multi"),
+                phrase_sampling=entry.get("phrase_sampling", "subset"),
+                negative_queries_per_image=entry.get("negative_queries_per_image", 0),
+            )
+        specs.append(DatasetSpec(source, ratio, options))
     return specs
 
 
@@ -129,7 +148,7 @@ def _load_mask(ref: Any, size: int) -> np.ndarray:
 
 
 class SFTDataset(torch.utils.data.Dataset):
-    """Random-access mixture of JSONL conversations.
+    """Random-access mixture of JSONL conversations and COCO detection samples.
 
     Samples that cannot be loaded (missing files, too long, inconsistent masks)
     are logged and replaced by a random other sample of the same kind.
@@ -161,17 +180,24 @@ class SFTDataset(torch.utils.data.Dataset):
         self.assistant_prefix_len = len(self._encode("<|im_start|>assistant\n"))
 
         rng = np.random.default_rng(seed)
-        self.offsets, rows, kinds = [], [], []
+        self.sources, rows, kinds = [], [], []
+        self.uses_epoch_indices = any(
+            spec.coco is not None and spec.coco.query_mode == "multi" for spec in self.specs
+        )
         for source_id, spec in enumerate(self.specs):
-            offsets, line_kinds = _index_lines(spec.path, self.load_masks)
-            selected = _resample(len(offsets), spec.ratio, rng)
-            self.offsets.append(offsets)
+            if spec.coco is None:
+                source, line_kinds = _index_lines(spec.path, self.load_masks)
+            else:
+                source = CocoDetectionSource(spec.path, spec.coco, seed)
+                line_kinds = np.full(len(source), KIND_IMAGE, dtype=np.int64)
+            selected = _resample(len(source), spec.ratio, rng)
+            self.sources.append(source)
             rows.append(np.stack([np.full_like(selected, source_id), selected], axis=1))
             kinds.append(line_kinds[selected])
             logger.info(
                 "%s: %d rows, ratio %.3g -> %d samples",
                 spec.path,
-                len(offsets),
+                len(source),
                 spec.ratio,
                 len(selected),
             )
@@ -185,10 +211,11 @@ class SFTDataset(torch.utils.data.Dataset):
     def __len__(self) -> int:
         return len(self.rows)
 
-    def __getitem__(self, index: int) -> dict[str, Any]:
+    def __getitem__(self, index: int | tuple[int, int]) -> dict[str, Any]:
+        index, epoch = index if isinstance(index, tuple) else (index, 0)
         for _ in range(_MAX_LOAD_ATTEMPTS):
             try:
-                return self._load(index)
+                return self._load(index, epoch)
             except Exception as error:  # noqa: BLE001 - one bad row must not stop training
                 logger.warning("skipping %s: %s", self._location(index), error)
                 index = int(random.choice(self._indices_by_kind[self.kinds[index]]))
@@ -198,17 +225,20 @@ class SFTDataset(torch.utils.data.Dataset):
         source_id, row = (int(value) for value in self.rows[index])
         return f"{self.specs[source_id].path} (row {row})"
 
-    def _read(self, index: int) -> dict[str, Any]:
+    def _read(self, index: int, epoch: int) -> dict[str, Any]:
         source_id, row = (int(value) for value in self.rows[index])
+        source = self.sources[source_id]
+        if isinstance(source, CocoDetectionSource):
+            return source.read(row, epoch)
         with self.specs[source_id].path.open("rb") as handle:
-            handle.seek(int(self.offsets[source_id][row]))
+            handle.seek(int(source[row]))
             return json.loads(handle.readline())
 
     def _encode(self, text: str) -> list[int]:
         return self.tokenizer(text, add_special_tokens=False)["input_ids"]
 
-    def _load(self, index: int) -> dict[str, Any]:
-        record = self._read(index)
+    def _load(self, index: int, epoch: int) -> dict[str, Any]:
+        record = self._read(index, epoch)
         images = record.get("images") or []
         if len(images) > 1:
             raise ValueError("at most one image per sample is supported")
@@ -218,6 +248,9 @@ class SFTDataset(torch.utils.data.Dataset):
         if images:
             with Image.open(Path(images[0]).expanduser()) as source:
                 image = source.convert("RGB")
+            expected_size = record.get("coco_image_size")
+            if expected_size and image.size != expected_size:
+                raise ValueError(f"COCO image dimensions {expected_size} differ from {image.size}")
             vision = self.image_processor(images=[image], return_tensors="pt")
             sample["pixel_values"] = vision["pixel_values"]
             sample["image_grid_thw"] = vision["image_grid_thw"]
@@ -285,7 +318,7 @@ class SFTDataset(torch.utils.data.Dataset):
         }
 
 
-class KindGroupedSampler(torch.utils.data.Sampler[int]):
+class KindGroupedSampler(torch.utils.data.Sampler[int | tuple[int, int]]):
     """Shuffle samples so that each run of ``group_size`` indices has a single kind.
 
     With ``group_size = world_size * per_device_batch_size`` every rank sees the
@@ -294,11 +327,14 @@ class KindGroupedSampler(torch.utils.data.Sampler[int]):
     ``group_size`` are topped up with random repeats.
     """
 
-    def __init__(self, kinds: np.ndarray, group_size: int, seed: int) -> None:
+    def __init__(
+        self, kinds: np.ndarray, group_size: int, seed: int, *, include_epoch: bool = False
+    ) -> None:
         self.kinds = np.asarray(kinds)
         self.group_size = int(group_size)
         self.seed = int(seed)
         self.epoch = 0
+        self.include_epoch = include_epoch
         counts = np.bincount(self.kinds)
         self.num_samples = int(sum(-(-n // self.group_size) * self.group_size for n in counts if n))
 
@@ -317,7 +353,12 @@ class KindGroupedSampler(torch.utils.data.Sampler[int]):
             indices = np.concatenate([indices, rng.choice(indices, missing)])
             groups.extend(indices.reshape(-1, self.group_size))
         for group in rng.permutation(len(groups)):
-            yield from groups[group].tolist()
+            indices = groups[group].tolist()
+            if self.include_epoch:
+                # Carry the epoch with the index, including to persistent DataLoader workers.
+                yield from ((index, self.epoch) for index in indices)
+            else:
+                yield from indices
 
 
 @dataclass

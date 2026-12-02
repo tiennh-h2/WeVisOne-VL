@@ -32,17 +32,33 @@ class ModelArguments:
         default=False,
         metadata={"help": "Train the pixel decoder on samples that provide masks."},
     )
+    lora: bool = field(
+        default=False,
+        metadata={"help": "Train LoRA adapters in the modules selected by the tune_* switches."},
+    )
+    lora_rank: int = field(default=16, metadata={"help": "LoRA adapter rank."})
+    lora_alpha: int = field(default=32, metadata={"help": "LoRA scaling numerator."})
+    lora_dropout: float = field(default=0.05, metadata={"help": "LoRA input dropout."})
     attn_implementation: str = field(
         default="sdpa", metadata={"help": "'sdpa', 'flash_attention_2' or 'eager'."}
     )
+
+    def __post_init__(self) -> None:
+        if self.lora:
+            if not any((self.tune_llm, self.tune_vision, self.tune_merger)):
+                raise ValueError("LoRA requires at least one of tune_llm, tune_vision, tune_merger")
+            if self.lora_rank <= 0 or self.lora_alpha <= 0:
+                raise ValueError("lora_rank and lora_alpha must be positive")
+            if not 0.0 <= self.lora_dropout < 1.0:
+                raise ValueError("lora_dropout must be in [0, 1)")
 
 
 @dataclass
 class DataArguments:
     data_config: str = field(
         metadata={
-            "help": "Dataset mixture YAML (see training/configs/sft_data.yaml) or a "
-            "single JSONL file."
+            "help": "Dataset mixture YAML, a conversation JSONL file, "
+            "or a COCO detection annotation JSON file."
         }
     )
     min_pixels: int = field(default=16 * 32 * 32)

@@ -14,8 +14,14 @@ import transformers
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 from .arguments import DataArguments, ModelArguments, TrainingArguments
-from .data import OBJ_TOKEN, SFTCollator, SFTDataset, load_data_config
-from .model import MASK_DECODER_FILE, WeVisOneForTraining, configure_trainable, load_mask_decoder
+from .data import KIND_TEXT, OBJ_TOKEN, SFTCollator, SFTDataset, load_data_config
+from .model import (
+    MASK_DECODER_FILE,
+    WeVisOneForTraining,
+    configure_lora,
+    configure_trainable,
+    load_mask_decoder,
+)
 from .trainer import WeVisOneTrainer
 
 logger = logging.getLogger(__name__)
@@ -40,6 +46,11 @@ def main() -> None:
         level=training_args.get_process_log_level(),
     )
     transformers.set_seed(training_args.seed)
+    if model_args.lora and training_args.gradient_checkpointing:
+        checkpointing = dict(training_args.gradient_checkpointing_kwargs or {})
+        if checkpointing.get("use_reentrant", False):
+            raise ValueError("LoRA requires non-reentrant gradient checkpointing for frozen inputs")
+        training_args.gradient_checkpointing_kwargs = {**checkpointing, "use_reentrant": False}
 
     processor = AutoProcessor.from_pretrained(
         model_args.model_name_or_path,
@@ -64,16 +75,18 @@ def main() -> None:
         dtype=dtype,
         attn_implementation=model_args.attn_implementation,
     )
-    configure_trainable(
-        qwen,
-        tune_vision=model_args.tune_vision,
-        tune_merger=model_args.tune_merger,
-        tune_llm=model_args.tune_llm,
-    )
-
     mask_decoder, decoder_cfg = load_mask_decoder(
         qwen, resolve_mask_decoder_path(model_args), obj_token_id
     )
+    if model_args.lora:
+        qwen = configure_lora(qwen, model_args)
+    else:
+        configure_trainable(
+            qwen,
+            tune_vision=model_args.tune_vision,
+            tune_merger=model_args.tune_merger,
+            tune_llm=model_args.tune_llm,
+        )
     model = WeVisOneForTraining(
         qwen,
         mask_decoder,
@@ -83,6 +96,7 @@ def main() -> None:
         mask_loss_weight=training_args.mask_loss_weight,
         mask_focal_weight=training_args.mask_focal_weight,
         mask_dice_weight=training_args.mask_dice_weight,
+        lora=model_args.lora,
     )
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info("trainable parameters: %s", f"{trainable:,}")
@@ -98,6 +112,8 @@ def main() -> None:
         max_masks_per_sample=data_args.max_masks_per_sample,
         seed=training_args.seed,
     )
+    if model_args.lora and not model_args.tune_llm and (dataset.kinds == KIND_TEXT).any():
+        raise ValueError("Text-only samples require --tune_llm True with LoRA")
     trainer = WeVisOneTrainer(
         model=model,
         args=training_args,

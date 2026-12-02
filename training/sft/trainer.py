@@ -28,8 +28,8 @@ def module_group(parameter_name: str) -> str:
 class WeVisOneTrainer(Trainer):
     """Trains :class:`~training.sft.model.WeVisOneForTraining`.
 
-    Checkpoints contain the Hugging Face model, the processor and
-    ``mask_decoder.pt``, i.e. they can be loaded directly by ``WeVisOneVL``.
+    Checkpoints contain the processor and ``mask_decoder.pt`` alongside the
+    Hugging Face backbone for full SFT or a PEFT adapter for LoRA.
     """
 
     def __init__(self, *args, **kwargs) -> None:
@@ -40,7 +40,9 @@ class WeVisOneTrainer(Trainer):
     def _get_train_sampler(self, train_dataset=None):
         dataset = train_dataset or self.train_dataset
         group_size = self.args.per_device_train_batch_size * self.args.world_size
-        return KindGroupedSampler(dataset.kinds, group_size, self.args.seed)
+        return KindGroupedSampler(
+            dataset.kinds, group_size, self.args.seed, include_epoch=dataset.uses_epoch_indices
+        )
 
     def create_optimizer(self, model=None):
         if self.optimizer is not None:

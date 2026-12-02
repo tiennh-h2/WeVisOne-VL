@@ -1,0 +1,70 @@
+datasets:
+  # - annotations: /data1/workspace/tien.nguyen/project/common/data/yap-2.1/cropped_floor_dataset_20261015_for_sam3/train/_annotations.coco.json
+  #   query_mode: multi
+  #   phrase_sampling: subset
+  #   negative_queries_per_image: 1000
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/builderformer-floorplan/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/deltraai-floor-plan-annotation2/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/doxle-floor-plan/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/drawing_details_and_section/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/floor-plan-87kzz/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/floor-plan-nnoub/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/floor-plan-rendering-custom-workflow/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/floorplan_region_detector/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/hades-floor-plan-object/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/sam3_public_dataset/plan-plumbing-fixtures/train/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/archcad-40k/sam3_data/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/floorplancad/sam3_train_00/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0
+
+  - annotations: /data1/workspace/ai_shared_workspace/dataset/floorplancad/sam3_train_01/_annotations.sam3.coco.json
+    query_mode: multi
+    phrase_sampling: subset
+    negative_queries_per_image: 0

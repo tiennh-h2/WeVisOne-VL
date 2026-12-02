@@ -91,6 +91,33 @@ datasets:
 Text-only, image and image-with-mask samples can be mixed freely. Each training
 step draws a single kind on all GPUs, so every rank runs the same modules.
 
+### COCO detection input
+
+Pass an existing COCO annotation JSON file directly to `--data_config` when
+image filenames are relative to the annotation directory. The trainer creates
+the detection conversations in memory. It reads COCO pixel-space `[x, y, w, h]`
+boxes and encodes them as normalized coordinate tokens.
+
+Use a YAML mixture to specify the image root or configure query sampling:
+
+```yaml
+datasets:
+  - annotations: /data/train/_annotations.coco.json
+    images: /data/train                # defaults to the annotation directory
+    query_mode: multi                  # multi (one row per image) or single (per category)
+    phrase_sampling: subset            # subset or all, for multi mode
+    negative_queries_per_image: 1000   # up to this many absent labels, default 0
+    ratio: 1.0
+```
+
+For multi-query samples, the category order and optional subset are sampled
+deterministically per image and epoch. Boxes within each category are sorted
+left to right. Categories marked as crowd on an image are excluded from that
+image's queries. Absent categories use Tencent's `<box>none</box>` target.
+Enable negative sampling for datasets with exhaustive category annotations.
+Use the JSONL path for mask or matting supervision. An example with the YAP‑2.1
+training path is in `training/configs/yap21_floor_coco.yaml`.
+
 ## Supervised fine-tuning
 
 ```bash
@@ -128,7 +155,7 @@ The mask loss is `focal * 200 + dice * 10` (`--mask_focal_weight`,
 `--mask_dice_weight`), averaged over the decoder outputs and added to the
 language-model loss with `--mask_loss_weight`.
 
-Every checkpoint (`checkpoint-*/` and the final `OUTPUT_DIR`) contains the
+For full SFT, every checkpoint (`checkpoint-*/` and the final `OUTPUT_DIR`) contains the
 Hugging Face model, the processor and `mask_decoder.pt`, so it loads directly:
 
 ```python
@@ -142,6 +169,44 @@ model = WeVisOneVL("outputs/sft")
 > without images leave the vision tower without gradients; pass
 > `--ddp_find_unused_parameters True --gradient_checkpointing_kwargs '{"use_reentrant": false}'`
 > when your data mixes samples with and without images.
+
+### LoRA fine-tuning
+
+Install the optional PEFT dependency with `pip install -e ".[train,lora]"`.
+With `--lora True`, the three `--tune_*` switches select where to add adapters.
+The backbone stays frozen, including its embeddings and LM head. The switches
+select the language transformer, the vision transformer blocks, and the main
+and DeepStack mergers, respectively. Enabled groups use their existing
+learning rates. Text-only rows require language adapters. The pixel decoder can still be fully tuned with
+`--train_mask_decoder True` when the JSONL provides masks.
+
+This example trains language and merger adapters on image-only detection data:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 GPUS_PER_NODE=1 \
+DATA_CONFIG=/absolute/path/to/train.jsonl OUTPUT_DIR=outputs/sft_lora \
+bash training/scripts/sft.sh \
+  --lora True --lora_rank 16 --lora_alpha 32 --lora_dropout 0.05 \
+  --tune_vision False --per_device_train_batch_size 1 \
+  --learning_rate 1e-4 --merger_lr 5e-5
+```
+
+Use `--tune_vision True --vision_lr 1e-5` to train vision adapters as well.
+LoRA uses non-reentrant gradient checkpointing when checkpointing is enabled.
+To resume, reuse the original launch settings and add
+`--resume_from_checkpoint outputs/sft_lora/checkpoint-1000`, substituting an
+existing numbered checkpoint. Keep the same distributed backend.
+
+LoRA outputs contain adapter weights, the processor and `mask_decoder.pt`.
+Merge a final output or numbered checkpoint before loading it with
+`WeVisOneVL`:
+
+```bash
+python -m training.sft.merge_lora \
+  --checkpoint outputs/sft_lora --output_dir outputs/sft_lora_merged
+```
+
+Use `--base_model` if the original backbone has moved since training.
 
 ## GRPO
 

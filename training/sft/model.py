@@ -43,6 +43,44 @@ def configure_trainable(qwen, *, tune_vision: bool, tune_merger: bool, tune_llm:
         merger.requires_grad_(tune_merger)
 
 
+def configure_lora(qwen, args):
+    try:
+        from peft import LoraConfig, get_peft_model
+    except ImportError as error:
+        raise ImportError('Install LoRA support with pip install -e ".[train,lora]"') from error
+
+    visual = qwen.model.visual
+    groups = {
+        "llm": (qwen.model.language_model,),
+        "vision": (visual.blocks,),
+        "merger": (visual.merger, *visual.deepstack_merger_list),
+    }
+    enabled = {"llm": args.tune_llm, "vision": args.tune_vision, "merger": args.tune_merger}
+    targets = []
+    for group, modules in groups.items():
+        if not enabled[group]:
+            continue
+        linears = {
+            module for root in modules for module in root.modules() if isinstance(module, nn.Linear)
+        }
+        names = [name for name, module in qwen.named_modules() if module in linears]
+        if not names:
+            raise ValueError(f"No linear layers found for LoRA in {group}")
+        targets.extend(names)
+
+    qwen.requires_grad_(False)
+    return get_peft_model(
+        qwen,
+        LoraConfig(
+            r=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules=targets,
+            bias="none",
+        ),
+    )
+
+
 class FinalHiddenCapture:
     """Record the last decoder-layer output as the input of the final norm.
 
@@ -85,9 +123,11 @@ class WeVisOneForTraining(nn.Module):
         mask_loss_weight: float,
         mask_focal_weight: float,
         mask_dice_weight: float,
+        lora: bool = False,
     ) -> None:
         super().__init__()
         self.qwen = qwen
+        self.lora = lora
         self.mask_decoder = mask_decoder
         self.decoder_cfg = decoder_cfg
         self.obj_token_id = int(obj_token_id)
@@ -103,9 +143,14 @@ class WeVisOneForTraining(nn.Module):
     def config(self):
         return self.qwen.config
 
+    @property
+    def backbone(self):
+        return self.qwen.get_base_model() if self.lora else self.qwen
+
     def gradient_checkpointing_enable(self, **kwargs) -> None:
-        self.qwen.gradient_checkpointing_enable(**kwargs)
-        self.qwen.enable_input_require_grads()
+        self.backbone.gradient_checkpointing_enable(**kwargs)
+        if not self.lora:
+            self.backbone.enable_input_require_grads()
 
     def forward(
         self,
@@ -140,9 +185,9 @@ class WeVisOneForTraining(nn.Module):
 
         with (
             VisualFeatureCapture(
-                self.qwen, feature_layers=self.decoder_cfg.vision_feature_layers
+                self.backbone, feature_layers=self.decoder_cfg.vision_feature_layers
             ) as visual,
-            FinalHiddenCapture(self.qwen) as final,
+            FinalHiddenCapture(self.backbone) as final,
         ):
             loss_text = self.qwen(**qwen_inputs).loss
         loss_mask = self._mask_loss(
@@ -209,9 +254,15 @@ class WeVisOneForTraining(nn.Module):
     def save_pretrained(
         self, output_dir: str, state_dict: dict[str, torch.Tensor] | None = None
     ) -> None:
-        """Write a Hugging Face model directory plus the ``mask_decoder.pt`` sidecar."""
+        """Save the backbone or its PEFT adapter, plus the pixel decoder sidecar."""
         state_dict = self.state_dict() if state_dict is None else state_dict
-        self.qwen.save_pretrained(output_dir, state_dict=_strip_prefix(state_dict, "qwen."))
+        backbone_state = _strip_prefix(state_dict, "qwen.")
+        if self.lora:
+            self.qwen.save_pretrained(
+                output_dir, state_dict=backbone_state, save_embedding_layers=False
+            )
+        else:
+            self.qwen.save_pretrained(output_dir, state_dict=backbone_state)
         decoder_state = _strip_prefix(state_dict, "mask_decoder.")
         torch.save(
             {
@@ -225,8 +276,18 @@ class WeVisOneForTraining(nn.Module):
 
     def load_checkpoint(self, checkpoint_dir: str) -> None:
         """Load weights written by :meth:`save_pretrained`."""
-        loaded = type(self.qwen).from_pretrained(checkpoint_dir, dtype=self.qwen.dtype)
-        self.qwen.load_state_dict(loaded.state_dict())
+        if self.lora:
+            active = self.qwen.peft_config["default"]
+            saved = type(active).from_pretrained(checkpoint_dir)
+            fields = ("base_model_name_or_path", "r", "lora_alpha", "lora_dropout", "target_modules")
+            if any(getattr(active, name) != getattr(saved, name) for name in fields):
+                raise ValueError("LoRA resume requires the original base model and LoRA settings")
+            self.qwen.load_adapter(
+                checkpoint_dir, adapter_name="default", is_trainable=True, strict_adapter_check="error"
+            )
+        else:
+            loaded = type(self.qwen).from_pretrained(checkpoint_dir, dtype=self.qwen.dtype)
+            self.qwen.load_state_dict(loaded.state_dict())
         sidecar = torch.load(
             Path(checkpoint_dir) / MASK_DECODER_FILE, map_location="cpu", weights_only=True
         )
